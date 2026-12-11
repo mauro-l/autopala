@@ -61,6 +61,9 @@ from app.models import (
 from app.pages import (
     COMPUTRABAJO_TERMS,
     fetch_computrabajo,
+    fetch_randstad,
+    fetch_talentia,
+    fetch_teamtailor,
     fetch_weremoto,
 )
 from app.push import (
@@ -76,9 +79,9 @@ LOG = logging.getLogger(__name__)
 DEFAULT_TIMEZONE = "America/Argentina/Buenos_Aires"
 # One run per hour between 09:00 and 20:59 local time: twelve slots a day.
 COLLECTION_WINDOW = (9, 21)
-# The full daily set (ATS boards, Remote OK, Jooble) runs twice: the morning pass
-# and one final evening pass, so a source that failed in the morning gets a second
-# chance the same day.
+# The full daily set (ATS boards, Remote OK, Jooble and the public feeds/pages)
+# runs twice: the morning pass and one final evening pass, so a source that failed
+# in the morning gets a second chance the same day.
 DAILY_HOURS = (9, 20)
 EVENING_HOUR = DAILY_HOURS[1]
 # The evening pass always asks LinkedIn the same broad term instead of taking its
@@ -263,6 +266,11 @@ def due_plans(
 
     if local.hour in DAILY_HOURS:
         plans.append(SourcePlan(name="remoteok", kind="remoteok"))
+        # Teamtailor is one JSON Feed request; TalentIA one listing page; Randstad
+        # paces three allowed pages (fresh page plus two technology keywords).
+        plans.append(SourcePlan(name="teamtailor", kind="teamtailor"))
+        plans.append(SourcePlan(name="talentia", kind="talentia"))
+        plans.append(SourcePlan(name="randstad", kind="randstad"))
 
     if jooble_enabled and local.hour in DAILY_HOURS:
         for term in JOOBLE_TERMS:
@@ -320,7 +328,7 @@ def adapt_rows(plan: SourcePlan, rows: Iterable[Mapping[str, Any]]) -> list[Norm
         return [from_remoteok_job(row) for row in rows]
     if plan.kind == "jooble":
         return [from_jooble_job(row) for row in rows]
-    if plan.kind in {"weremoto", "computrabajo"}:
+    if plan.kind in {"weremoto", "computrabajo", "teamtailor", "talentia", "randstad"}:
         return [from_web_page_job(row) for row in rows]
     raise ValueError(f"unknown source kind: {plan.kind}")
 
@@ -1129,6 +1137,12 @@ def build_scraper(
             if not term:
                 raise ValueError("computrabajo plan without a search term")
             return fetch_computrabajo(term, transport=request)
+        if plan.kind == "teamtailor":
+            return fetch_teamtailor(transport=request)
+        if plan.kind == "talentia":
+            return fetch_talentia(transport=request)
+        if plan.kind == "randstad":
+            return fetch_randstad(transport=request)
         return _fetch_ats(plan, transport=request)
 
     return scrape

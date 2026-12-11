@@ -130,7 +130,7 @@ Schedule is local Argentina time (`SCRAPE_TIMEZONE`, default `America/Argentina/
 - one collection slot per hour in `COLLECTION_WINDOW = (9, 21)` — twelve slots, inclusive start, exclusive end, so the last run starts at 20:00;
 - LinkedIn runs every slot with `LINKEDIN_TERMS` (11 frontend-first terms, Spanish and English) rotating one per hour from 09:00 to 19:00, `items=20`, `hours_old=168`. The list must hold at least one distinct term per rotation slot, and its length must not divide 24, or the same hour would receive the same term every day. The 20:00 pass does not take its turn in the rotation: it always searches `EVENING_LINKEDIN_TERM = "desarrollador fullstack"`;
 - Indeed runs only at `INDEED_HOURS = (9, 12, 15, 20)`, `items=30`, `country_indeed="Argentina"`, and **never** receives `hours_old`;
-- the full daily set — curated ATS boards via the public board APIs (`greenhouse`, `ashby`), Remote OK and Jooble — runs at `DAILY_HOURS = (9, 20)`, never through jobdrop. The morning pass is the main one and the 20:00 pass is a second chance for a source that failed earlier;
+- the full daily set — curated ATS boards via the public board APIs (`greenhouse`, `ashby`), Remote OK, Jooble, the Rooftop Teamtailor JSON Feed, TalentIA and Randstad — runs at `DAILY_HOURS = (9, 20)`, never through jobdrop. The morning pass is the main one and the 20:00 pass is a second chance for a source that failed earlier;
 - WeRemoto runs once at `WEREMOTO_HOUR = 12` from its public listing page (one request);
 - CompuTrabajo runs at `COMPUTRABAJO_HOUR = 13` with `COMPUTRABAJO_TERMS` (3 terms), one request per term and no paging. Both boards sit after noon because the panel is user-started and a morning boot is not guaranteed; the 20:00 pass does not repeat them.
 
@@ -163,17 +163,21 @@ The user wants explicit control over when the worker runs, so **nothing autostar
 
 `SupabaseWriter` sends the key on `apikey` always, and adds `Authorization: Bearer <key>` **only when the key starts with `eyJ`**. Legacy `service_role` keys are JWTs and work on either header; new `sb_secret_*` keys are not JWTs and PostgREST rejects them on `Authorization`, so they must travel on `apikey` alone. Both paths are pinned in `backend/tests/test_worker.py`.
 
-## Public HTML boards (implemented, `backend/app/pages.py`, tested)
+## Public job sources (implemented, `backend/app/pages.py`, tested)
 
-Two of the fifteen requested portals are reachable as public, server-rendered
-listing pages, so they are read with a stdlib `HTMLParser`: no browser, no
-JavaScript, no paid API. Each plan makes **one** request and a non-200 fails only
-its own `scrape_runs` row, never the other sources in that hour.
+Five requested portals are reachable as public, server-rendered listings or a
+public JSON Feed, so they are read with the standard library: no browser, no
+JavaScript, no paid API. Each plan makes **one** request (Randstad paces three
+allowed pages), and a non-200 fails only its own `scrape_runs` row, never the
+other sources in that hour.
 
-| source | hour | terms | robots | verified |
+| source | schedule | access | robots | verified |
 | --- | --- | --- | --- | --- |
-| `weremoto` | 10 | — (homepage) | `Allow: /`, only `/diagnostics` disallowed | 200, 30 cards, full description in the card |
-| `computrabajo` | 11 | 3 (`desarrollador-frontend`, `react`, `desarrollador-junior`) | listing paths allowed; `Ajax`, `_services` and the faceted query variants disallowed | 200, 20 cards per term, absolute offer URL |
+| `weremoto` | hour 12 | homepage, one request | `Allow: /`, only `/diagnostics` disallowed | 200, 30 cards, full description in the card |
+| `computrabajo` | hour 13 | 3 terms, one request each | listing paths allowed; `Ajax`, `_services` and the faceted query variants disallowed | 200, 20 cards per term, absolute offer URL |
+| `teamtailor` (`rooftop.na.teamtailor.com`) | daily 9/20 | `/jobs.json` JSON Feed 1.1, one request | allows all except `/app/`, `/messages/`, `/messenger/`, `/facebook/tab/`, `/jobs/internal/` | 200, 12 items, `content_html` + schema.org `JobPosting` |
+| `talentia` (`empleos.talentia.com`) | daily 9/20 | `/offers`, one request | `Allow: /`; only `/api/`, `/admin/`, `/auth/`, `/dashboard/`, `/profile/`, `/register` disallowed | 200, 10 server-rendered cards, no description on the card |
+| `randstad` (`www.randstad.com.ar`) | daily 9/20 | `/trabajos/` + the two technology `q-` pages, three requests with 2 s pacing | base, `page-N` and `q-` paths allowed; `search=`, facet/`,` variants, `apply` and CMS paths disallowed | 200, 30 cards per page; detail page carries ~13.8k chars of JD |
 
 The rest of T1's page candidates are recorded as unusable, not silently skipped:
 **Remoters** answered HTTP 520 twice; **Laborum** is a JavaScript-only shell
@@ -181,7 +185,14 @@ The rest of T1's page candidates are recorded as unusable, not silently skipped:
 **Domestika** answered HTTP 403; **SoyFreelancer** publishes only
 `/trabajos-freelance` project listings (`/empleos` is 404) and its robots
 disallows the project detail pages, so it is excluded under the
-traditional-employment rule.
+traditional-employment rule. Two later handovers are **blocked under the same
+policy**: **PeopleForce** (`eldar.peopleforce.io`) serves its careers page but its
+`robots.txt` is `User-agent: * / Disallow: /` (only `LinkedInBot` and
+`facebookexternalhit` are allowed), and **Accenture** returns a client-side
+skeleton whose real data lives in a Workday host that answers HTTP 429 on every
+request, while `accenture.com/robots.txt` disallows `*/careers/jobsearch?`.
+Neither is implemented by spoofing a bot User-Agent: that is evasion under S3 and
+can get the collection IP blocked for the sources that do work.
 
 Rules that are easy to break, pinned by `backend/tests/test_pages.py`:
 
@@ -202,6 +213,22 @@ Rules that are easy to break, pinned by `backend/tests/test_pages.py`:
   is deliberately collapsed.
 - **A card without a real title and link is dropped in the parser**, never sent
   upstream as a titleless row that would mark the whole run as `error`.
+- **Teamtailor's feed item is the job.** `content_html` is stripped to text, the
+  company comes from `_jobposting.hiringOrganization.name`, the location from
+  `jobLocation[0].address.addressLocality`, and `jobLocationType == "TELECOMMUTE"`
+  marks it remote. No detail request is needed.
+- **TalentIA's card is one anchor to `/offers/<slug>`.** The title is the `h3`, the
+  company is the logo `aria-label` with the company button as fallback, and the
+  badge spans must be classified by text: skip the `Modalidad` / `Jornada` /
+  `Experiencia` labels and the `—` placeholder, read `Remoto` / `Híbrido` /
+  `Presencial` as modality, a `_JOB_TYPES` value as the job type, and the first
+  remaining span with a comma as the location. The card has no description.
+- **Randstad's card is `li[data-rs-card]`.** The title is the `cards__link` anchor,
+  the `cards__meta` list carries location first and job type second, the snippet is
+  `cards__description`, and the date is `publicado el DD <mes> YYYY` (full month
+  name, parsed by its first three letters). The client is not published, so the
+  company is `Randstad`; `source_job_id` is `data-jobid` or the numeric tail of the
+  URL. A failed page is logged and skipped, so one 503 does not lose the others.
 
 ## Notifications (implemented, `backend/app/push.py`, tested)
 
